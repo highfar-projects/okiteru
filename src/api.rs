@@ -18,6 +18,7 @@ use serde_json::json;
 
 use crate::agent_auth;
 use crate::config::{ConfigError, Detail, Device, NewDevice, Patch, Store};
+use crate::follow;
 use crate::auth::AuthState;
 use crate::push::PushStore;
 use crate::retry::{Retries, Step};
@@ -30,6 +31,8 @@ use crate::{agent, discovery, log, nic, wol};
 pub const MAX_BODY: usize = 16 * 1024;
 const WAKE_COOLDOWN: Duration = Duration::from_secs(2);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(1);
+/// つながらない機器の新しい IP を探す間隔(機器ごと)。眠っている機器のために毎回探さない。
+const FOLLOW_INTERVAL: Duration = Duration::from_secs(60);
 
 pub struct Request {
     pub method: String,
@@ -234,6 +237,8 @@ pub struct App {
     last_wake: Mutex<HashMap<u32, Instant>>,
     tracker: Mutex<Tracker>,
     retries: Mutex<Retries>,
+    /// 機器ごとの、新しい IP を最後に探した時刻
+    follow_tried: Mutex<HashMap<u32, Instant>>,
 }
 
 impl App {
@@ -247,6 +252,7 @@ impl App {
             last_wake: Mutex::new(HashMap::new()),
             tracker: Mutex::new(Tracker::default()),
             retries: Mutex::new(Retries::default()),
+            follow_tried: Mutex::new(HashMap::new()),
         }
     }
 
@@ -326,10 +332,48 @@ impl App {
 
     /// 画面が開かれていなくても起動・停止を記録できるよう、定期的に呼ぶ。
     pub fn monitor_once(&self) {
-        let devices = lock(&self.store).devices().to_vec();
-        let up = probe_all(&devices);
+        let mut devices = lock(&self.store).devices().to_vec();
+        let mut up = probe_all(&devices);
+        self.follow_ips(&mut devices, &mut up);
         self.observe(&devices, &up);
         self.resend_wakes(&devices, &up);
+    }
+
+    /// 確認ポートにつながらなかった機器の IP が(DHCP で)変わっていないか、MAC を手がかりに探す。
+    /// 新しい IP で確認ポートにつながったら、登録を書き換えて「起きている」として扱う。
+    /// 状態の変化を見る前に呼ぶので、IP が変わっただけで「停止した」と記録しない。
+    fn follow_ips(&self, devices: &mut [Device], up: &mut [bool]) {
+        let now = Instant::now();
+        let due: Vec<usize> = {
+            let mut tried = lock(&self.follow_tried);
+            let mut due = Vec::new();
+            for (i, (device, &up)) in devices.iter().zip(up.iter()).enumerate() {
+                if up {
+                    tried.remove(&device.id);
+                } else if tried.get(&device.id).is_none_or(|t| now.saturating_duration_since(*t) >= FOLLOW_INTERVAL) {
+                    tried.insert(device.id, now);
+                    due.push(i);
+                }
+            }
+            due
+        };
+        if due.is_empty() {
+            return;
+        }
+        let Ok(Some(nic)) = nic::detect() else { return };
+        let found = follow::search(&due.iter().map(|&i| &devices[i]).collect::<Vec<_>>(), &nic);
+        for (&i, candidates) in due.iter().zip(found) {
+            let (id, old, port) = (devices[i].id, devices[i].ip, devices[i].check_port);
+            let Some(ip) = candidates.into_iter().find(|&ip| probe(ip, port)) else { continue };
+            match lock(&self.store).update(id, Patch { ip: Some(ip), ..Patch::default() }) {
+                Ok(updated) => {
+                    log::line(&format!("「{}」の IP が変わっていたので、登録を書き換えました: {old} → {ip}", updated.name));
+                    devices[i] = updated;
+                    up[i] = true;
+                }
+                Err(e) => log::line(&format!("「{}」の新しい IP({ip})を登録できませんでした: {e}", devices[i].name)),
+            }
+        }
     }
 
     /// 起動要求のあと起きていない機器へ、マジックパケットを送り直す(上限まで)。
@@ -399,6 +443,7 @@ impl App {
                 lock(&self.last_wake).remove(&id);
                 lock(&self.tracker).forget(id);
                 lock(&self.retries).stop(id);
+                lock(&self.follow_tried).remove(&id);
                 if let Err(e) = lock(&self.schedules).remove_for_device(id) {
                     log::line(&format!("機器の予約を消せませんでした: {e}"));
                 }
