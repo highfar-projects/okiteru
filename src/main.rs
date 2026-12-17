@@ -9,6 +9,7 @@ mod auth_api;
 mod arp;
 mod config;
 mod discovery;
+mod follow;
 mod log;
 mod nic;
 mod power;
@@ -326,6 +327,7 @@ mod policy_tests {
             ("arp.rs", include_str!("arp.rs")),
             ("config.rs", include_str!("config.rs")),
             ("discovery.rs", include_str!("discovery.rs")),
+            ("follow.rs", include_str!("follow.rs")),
             ("log.rs", include_str!("log.rs")),
             ("nic.rs", include_str!("nic.rs")),
             ("power.rs", include_str!("power.rs")),
