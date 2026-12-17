@@ -79,16 +79,16 @@ pub fn read_table() -> std::io::Result<Vec<Entry>> {
 }
 
 /// `ip` に 1 パケット送って ARP を解決させる。結果は ARP テーブルで読む。
-pub fn poke(ip: Ipv4Addr, nic_ip: Ipv4Addr) {
+pub fn poke(ip: Ipv4Addr, nic_ip: Ipv4Addr) -> std::io::Result<()> {
     // discard ポートへ送る。応答は不要で、ARP の解決だけが目的。
-    if let Ok(socket) = UdpSocket::bind((nic_ip, 0)) {
-        let _ = socket.send_to(&[0], (ip, 9));
-    }
+    let socket = UdpSocket::bind((nic_ip, 0))?;
+    let _ = socket.send_to(&[0], (ip, 9));
+    Ok(())
 }
 
 /// `ip` に 1 パケット送って ARP を解決させ、MAC を返す。見つからなければ `None`。
 pub fn lookup(ip: Ipv4Addr, nic_ip: Ipv4Addr) -> std::io::Result<Option<Mac>> {
-    poke(ip, nic_ip);
+    poke(ip, nic_ip)?;
     Ok(read_table()?
         .into_iter()
         .find(|e| e.ip == ip && e.iface.is_none_or(|i| i == nic_ip))

@@ -300,7 +300,11 @@ impl App {
     fn list(&self) -> Response {
         let devices = lock(&self.store).devices().to_vec();
         let up = probe_all(&devices);
-        self.observe(&devices, &up);
+        // 起動は画面からもすぐ記録する。停止の判定は、IP の追従を済ませてから監視が行う
+        // (ここで「つながらない」を数えると、IP が変わっただけで停止と記録しうる)。
+        let (awake, yes): (Vec<Device>, Vec<bool>) =
+            devices.iter().zip(&up).filter(|(_, up)| **up).map(|(d, _)| (d.clone(), true)).unzip();
+        self.observe(&awake, &yes);
         let retries = lock(&self.retries);
         let views: Vec<_> = devices
             .iter()
@@ -364,8 +368,16 @@ impl App {
         let found = follow::search(&due.iter().map(|&i| &devices[i]).collect::<Vec<_>>(), &nic);
         for (&i, candidates) in due.iter().zip(found) {
             let (id, old, port) = (devices[i].id, devices[i].ip, devices[i].check_port);
-            let Some(ip) = candidates.into_iter().find(|&ip| probe(ip, port)) else { continue };
-            match lock(&self.store).update(id, Patch { ip: Some(ip), ..Patch::default() }) {
+            // ARP の古い項目が指す IP に、いまは別の機器がいるかもしれない。つながったあとの
+            // (解決し直された)ARP でも同じ MAC であることを確かめる。
+            let mac = devices[i].mac;
+            let Some(ip) = candidates.into_iter().find(|&ip| probe(ip, port) && follow::still_at(ip, mac, nic.ip)) else { continue };
+            let mut store = lock(&self.store);
+            // 探している間に画面から IP を変えられていたら、そちらを優先する
+            if store.get(id).map(|d| d.ip) != Some(old) {
+                continue;
+            }
+            match store.update(id, Patch { ip: Some(ip), ..Patch::default() }) {
                 Ok(updated) => {
                     log::line(&format!("「{}」の IP が変わっていたので、登録を書き換えました: {old} → {ip}", updated.name));
                     devices[i] = updated;
@@ -676,6 +688,18 @@ mod tests {
         r.content_type = None;
         assert_eq!(app.handle(&r).status, 415);
         assert_eq!(app.handle(&req("PUT", "/api/devices", "")).status, 405);
+    }
+
+    #[test]
+    fn the_list_does_not_count_unreachable_devices() {
+        // 停止の判定は IP の追従を済ませた監視に任せる。一覧の「つながらない」は数えない
+        let app = app("list-unreachable");
+        let add = r#"{"name":"不在","mac":"02:00:00:00:00:09","ip":"10.255.255.1","check_port":1}"#;
+        let id = body_json(&app.handle(&req("POST", "/api/devices", add)))["id"].as_u64().unwrap() as u32;
+        for _ in 0..3 {
+            assert_eq!(body_json(&app.handle(&req("GET", "/api/devices", "")))[0]["up"], false);
+        }
+        assert_eq!(lock(&app.tracker).observe(id, false, Instant::now()), Some(Event::Initial { up: false }));
     }
 
     #[test]

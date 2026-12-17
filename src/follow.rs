@@ -2,7 +2,8 @@
 //!
 //! 流れ: tailnet の端末一覧から LAN 上の IP を集めて 1 パケットずつ送り(ARP を解決させる)→
 //! ARP テーブルを 1 回読む → 登録した MAC を持つ、登録と違う IP を候補にする。
-//! ARP テーブルには古い項目も残るので、確認ポートにつながった候補だけを採る(呼び出し側)。
+//! ARP テーブルには古い項目も残るので、確認ポートにつながり、解決し直した ARP でも
+//! 同じ MAC だった候補だけを採る(呼び出し側)。
 
 use std::net::Ipv4Addr;
 
@@ -50,10 +51,15 @@ pub fn search(devices: &[&Device], nic: &Iface) -> Vec<Vec<Ipv4Addr>> {
         peers = tailscale::status().unwrap_or(peers);
     }
     for ip in peers.iter().filter(|p| p.online).filter_map(|p| p.lan_ip(|a| nic.contains(a))) {
-        arp::poke(ip, nic.ip);
+        let _ = arp::poke(ip, nic.ip);
     }
     let table = arp::read_table().unwrap_or_default();
     devices.iter().map(|d| candidates(d, &table, &peers, nic)).collect()
+}
+
+/// `ip` の MAC が、いまも `mac` か(ARP を解決し直してから読む)。
+pub fn still_at(ip: Ipv4Addr, mac: crate::wol::Mac, nic_ip: Ipv4Addr) -> bool {
+    matches!(arp::lookup(ip, nic_ip), Ok(Some(m)) if m == mac)
 }
 
 #[cfg(test)]
