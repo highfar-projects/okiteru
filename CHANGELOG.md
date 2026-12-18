@@ -1,6 +1,6 @@
 # 変更履歴
 
-## 未リリース
+## 1.3.0 - 2026-12-18
 
 - IPv6 の LAN に対応: Tailscale の直接経路が IPv6 のとき(IPv6 が使える LAN ではそうなる)、「探す」に同じ LAN の機器が出ず、IP の追従も Tailscale の手がかりを使えなかった。近隣の表(Windows は `netsh interface ipv6 show neighbors`、Linux は `ip -6 neigh`、macOS は `ndp -an`)で MAC を引き、ARP の表でその MAC の IPv4 を求める。ARP の表に無ければ、サブネット(/22 まで)の各アドレスに 1 パケットずつ送ってから読み直す。IP の追従で、IPv6 で直接つながっている agent に毎回 `tailscale ping` を打っていたのも直した(#22)
 
