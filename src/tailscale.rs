@@ -4,8 +4,10 @@
 //! - peer の `Addrs` は常に null で使えない。
 //! - `tailscale ping` の `via` は直接経路でも IPv6 のことがあり、LAN の IPv4 は出ない。
 //! - ping の後の `status --json` では、`CurAddr` に `192.168.x.x:41641` が入る。
+//!   ただし IPv6 が使える LAN では、同じ LAN の相手でも `[2400:…]:41641` になる。
 //!
 //! そのため「ping で直接経路を張らせ、`status` の `CurAddr` を読む」流れにする。
+//! `CurAddr` が IPv6 のときの IPv4 は、近隣の表と ARP の表から求める(`lan.rs`)。
 //! `status --json` の形式は変わりうる(公式の注意書き)ので、必要な項目だけを
 //! 欠けていても読める形で取り、解析に失敗したら呼び出し側で ARP に落とす。
 

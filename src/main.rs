@@ -10,6 +10,7 @@ mod arp;
 mod config;
 mod discovery;
 mod follow;
+mod lan;
 mod log;
 mod nic;
 mod power;
@@ -328,6 +329,7 @@ mod policy_tests {
             ("config.rs", include_str!("config.rs")),
             ("discovery.rs", include_str!("discovery.rs")),
             ("follow.rs", include_str!("follow.rs")),
+            ("lan.rs", include_str!("lan.rs")),
             ("log.rs", include_str!("log.rs")),
             ("nic.rs", include_str!("nic.rs")),
             ("power.rs", include_str!("power.rs")),
