@@ -1,6 +1,6 @@
 # 変更履歴
 
-## 未リリース
+## 1.2.1 - 2026-12-18
 
 - `tailscale status` が失敗したとき(Tailscale の停止中・権限不足など)、JSON の解析エラー(`EOF while parsing`)ではなく、終了コードと stderr の原因を返す。「探す」のエラーとログに出る
 
