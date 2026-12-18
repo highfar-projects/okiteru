@@ -95,6 +95,18 @@ fn binary() -> &'static str {
 
 pub fn status() -> std::io::Result<Vec<Peer>> {
     let out = Command::new(binary()).args(["status", "--json"]).output()?;
+    // 失敗時は stdout が空になり、JSON の解析エラー("EOF while parsing")しか見えなくなる。
+    // 原因(停止中・権限不足など)は stderr に出るので、それを返す。
+    if !out.status.success() || out.stdout.iter().all(u8::is_ascii_whitespace) {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let detail = stderr.trim();
+        let msg = if detail.is_empty() {
+            format!("tailscale status が失敗しました({})", out.status)
+        } else {
+            format!("tailscale status が失敗しました({}): {detail}", out.status)
+        };
+        return Err(std::io::Error::other(msg));
+    }
     parse_status(&String::from_utf8_lossy(&out.stdout))
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
