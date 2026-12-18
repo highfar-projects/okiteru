@@ -1,7 +1,7 @@
 //! tailnet の端末から、同じ LAN にいる機器の候補を作る。
 //!
 //! 流れ: オンラインの端末に `tailscale ping` を打って直接経路を張らせる →
-//! `status` の `CurAddr` から LAN 上の IP を得る → ARP で MAC を引く。
+//! `status` の `CurAddr` から LAN 上の IPv4 と MAC を求める(`lan::locate`。IPv6 の経路にも対応)。
 
 use std::io;
 use std::net::Ipv4Addr;
@@ -11,7 +11,7 @@ use serde::Serialize;
 
 use crate::nic::Iface;
 use crate::wol::Mac;
-use crate::{arp, tailscale};
+use crate::{lan, tailscale};
 
 /// 同時に ping する端末の上限。
 const MAX_PINGS: usize = 32;
@@ -41,12 +41,15 @@ pub fn scan(nic: &Iface) -> io::Result<Vec<Candidate>> {
         }
     });
 
-    let mut found = Vec::new();
-    for peer in tailscale::status()?.into_iter().filter(|p| p.online) {
-        let Some(ip) = peer.lan_ip(|a| nic.contains(a)) else { continue };
-        if let Ok(Some(mac)) = arp::lookup(ip, nic.ip) {
-            found.push(Candidate { host_name: peer.host_name, os: peer.os, ip, mac, tailnet_ip: peer.tailscale_ip });
+    let peers = tailscale::status()?;
+    let mut found: Vec<Candidate> = Vec::new();
+    for l in lan::locate(&peers, nic, |_| true) {
+        // 同じ端末に IPv4 が複数あるとき(ARP の古い項目など)は、最初の 1 つだけを出す
+        if found.iter().any(|c| c.mac == l.mac) {
+            continue;
         }
+        let peer = &peers[l.peer];
+        found.push(Candidate { host_name: peer.host_name.clone(), os: peer.os.clone(), ip: l.ip, mac: l.mac, tailnet_ip: peer.tailscale_ip });
     }
     Ok(found)
 }

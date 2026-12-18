@@ -1,24 +1,24 @@
 //! DHCP で機器の IP が変わったとき、MAC を手がかりに新しい IP を見つける。
 //!
-//! 流れ: tailnet の端末一覧から LAN 上の IP を集めて 1 パケットずつ送り(ARP を解決させる)→
-//! ARP テーブルを 1 回読む → 登録した MAC を持つ、登録と違う IP を候補にする。
+//! 流れ: tailnet の端末の LAN 上の IPv4 と MAC を求めて(`lan::locate`。ARP を解決させる)→
+//! ARP テーブルを読む → 登録した MAC を持つ、登録と違う IP を候補にする。
 //! ARP テーブルには古い項目も残るので、確認ポートにつながり、解決し直した ARP でも
 //! 同じ MAC だった候補だけを採る(呼び出し側)。
 
 use std::net::Ipv4Addr;
 
 use crate::arp::{self, Entry};
+use crate::lan::{self, Located};
 use crate::config::Device;
 use crate::nic::Iface;
 use crate::tailscale::{self, Peer};
 
 /// 登録した MAC を持つ、登録と違う IP を返す(同じ NIC のサブネットのものだけ)。
-/// agent の Tailscale の IP が分かっている機器は、その端末が名乗る LAN の IP を先に並べる。
-pub fn candidates(device: &Device, table: &[Entry], peers: &[Peer], nic: &Iface) -> Vec<Ipv4Addr> {
-    let preferred = device
-        .tailnet_ip
-        .and_then(|t| peers.iter().find(|p| p.online && p.tailscale_ip == Some(t)))
-        .and_then(|p| p.lan_ip(|a| nic.contains(a)));
+/// agent の Tailscale の IP が分かっている機器は、その端末の LAN 上の IP を先に並べる。
+pub fn candidates(device: &Device, table: &[Entry], located: &[Located], peers: &[Peer], nic: &Iface) -> Vec<Ipv4Addr> {
+    let preferred = device.tailnet_ip.and_then(|t| {
+        located.iter().find(|l| l.mac == device.mac && peers[l.peer].tailscale_ip == Some(t)).map(|l| l.ip)
+    });
     let mut found: Vec<Ipv4Addr> = table
         .iter()
         .filter(|e| e.mac == device.mac && e.iface.is_none_or(|i| i == nic.ip))
@@ -38,7 +38,7 @@ pub fn search(devices: &[&Device], nic: &Iface) -> Vec<Vec<Ipv4Addr>> {
     let cold: Vec<Ipv4Addr> = devices
         .iter()
         .filter_map(|d| d.tailnet_ip)
-        .filter(|&t| peers.iter().any(|p| p.online && p.tailscale_ip == Some(t) && p.lan_ip(|a| nic.contains(a)).is_none()))
+        .filter(|&t| peers.iter().any(|p| p.online && p.tailscale_ip == Some(t) && p.cur_addr.is_none()))
         .collect();
     if !cold.is_empty() {
         std::thread::scope(|s| {
@@ -50,11 +50,9 @@ pub fn search(devices: &[&Device], nic: &Iface) -> Vec<Vec<Ipv4Addr>> {
         });
         peers = tailscale::status().unwrap_or(peers);
     }
-    for ip in peers.iter().filter(|p| p.online).filter_map(|p| p.lan_ip(|a| nic.contains(a))) {
-        let _ = arp::poke(ip, nic.ip);
-    }
+    let located = lan::locate(&peers, nic, |mac| devices.iter().any(|d| d.mac == mac));
     let table = arp::read_table().unwrap_or_default();
-    devices.iter().map(|d| candidates(d, &table, &peers, nic)).collect()
+    devices.iter().map(|d| candidates(d, &table, &located, &peers, nic)).collect()
 }
 
 /// `ip` の MAC が、いまも `mac` か(ARP を解決し直してから読む)。
@@ -104,7 +102,7 @@ mod tests {
             entry([192, 168, 0, 46], "b0:82:e2:37:d4:4d"), // 登録どおりの古い項目
             entry([192, 168, 0, 41], "b0:82:e2:37:d4:4d"),
         ];
-        let got = candidates(&device([192, 168, 0, 46], None), &table, &[], &nic());
+        let got = candidates(&device([192, 168, 0, 46], None), &table, &[], &[], &nic());
         assert_eq!(got, [Ipv4Addr::new(192, 168, 0, 41)]);
     }
 
@@ -113,23 +111,27 @@ mod tests {
         let mut other_nic = entry([192, 168, 0, 50], "b0:82:e2:37:d4:4d");
         other_nic.iface = Some(Ipv4Addr::new(10, 0, 0, 2));
         let table = [entry([192, 168, 1, 41], "b0:82:e2:37:d4:4d"), other_nic];
-        assert!(candidates(&device([192, 168, 0, 46], None), &table, &[], &nic()).is_empty());
+        assert!(candidates(&device([192, 168, 0, 46], None), &table, &[], &[], &nic()).is_empty());
     }
 
     #[test]
-    fn prefers_the_address_the_agent_reports() {
+    fn prefers_the_address_of_the_agent() {
+        // agent の端末の直接経路が IPv6 でも、MAC を通して求めた IPv4 を先に試す
         let t = Ipv4Addr::new(100, 73, 36, 79);
         let table = [entry([192, 168, 0, 40], "b0:82:e2:37:d4:4d"), entry([192, 168, 0, 41], "b0:82:e2:37:d4:4d")];
-        let peers = [peer(t, "192.168.0.41:41641")];
-        let got = candidates(&device([192, 168, 0, 46], Some(t)), &table, &peers, &nic());
+        let peers = [peer(t, "[2400:4052::5]:41641")];
+        let located = [Located { peer: 0, ip: Ipv4Addr::new(192, 168, 0, 41), mac: Mac::parse("b0:82:e2:37:d4:4d").unwrap() }];
+        let got = candidates(&device([192, 168, 0, 46], Some(t)), &table, &located, &peers, &nic());
         assert_eq!(got, [Ipv4Addr::new(192, 168, 0, 41), Ipv4Addr::new(192, 168, 0, 40)]);
     }
 
     #[test]
-    fn the_agent_address_alone_is_not_enough() {
-        // ARP で MAC を確かめられない IP は候補にしない(別の機器かもしれない)
+    fn a_located_address_with_another_mac_is_not_preferred() {
         let t = Ipv4Addr::new(100, 73, 36, 79);
+        let table = [entry([192, 168, 0, 40], "b0:82:e2:37:d4:4d")];
         let peers = [peer(t, "192.168.0.41:41641")];
-        assert!(candidates(&device([192, 168, 0, 46], Some(t)), &[], &peers, &nic()).is_empty());
+        let located = [Located { peer: 0, ip: Ipv4Addr::new(192, 168, 0, 41), mac: Mac::parse("02:00:00:00:00:41").unwrap() }];
+        let got = candidates(&device([192, 168, 0, 46], Some(t)), &table, &located, &peers, &nic());
+        assert_eq!(got, [Ipv4Addr::new(192, 168, 0, 40)]);
     }
 }

@@ -1,6 +1,6 @@
-//! LAN 上の機器の MAC アドレスを ARP テーブルから引く。
+//! LAN 上の機器の MAC アドレスを ARP テーブル(IPv4)と近隣の表(IPv6、NDP)から引く。
 
-use std::net::{Ipv4Addr, UdpSocket};
+use std::net::{Ipv4Addr, Ipv6Addr, UdpSocket};
 
 use crate::wol::Mac;
 
@@ -15,6 +15,62 @@ pub struct Entry {
 /// Windows の `arp -a` を読む。日本語・英語どちらの表示でも読めるよう、
 /// 見出しは `---` を含む行、項目は「IPv4 + MAC」の並びだけで判定する。
 /// Tailscale の NIC は MAC を持たず、2 列目が「動的」などになるので読み飛ばされる。
+/// 近隣の表(IPv6)の項目。
+#[derive(Debug, PartialEq, Eq)]
+pub struct Entry6 {
+    pub ip: Ipv6Addr,
+    pub mac: Mac,
+}
+
+/// `fe80::1%en0` のようなスコープ付きの表記も読む。
+fn parse_v6(token: &str) -> Option<Ipv6Addr> {
+    token.split('%').next()?.parse().ok()
+}
+
+/// 各桁の先頭の 0 を省いた MAC(macOS の `0:11:22:aa:bb:c`)も読む。実機の MAC だけを返す。
+fn parse_mac_loose(token: &str) -> Option<Mac> {
+    let octets: Vec<String> = token.split([':', '-']).map(|o| format!("{o:0>2}")).collect();
+    Mac::parse(&octets.join(":")).ok().filter(Mac::is_unicast)
+}
+
+/// Windows の `netsh interface ipv6 show neighbors` を読む。項目は「IPv6 + MAC」の並びだけで
+/// 判定するので、表示の言語に関係なく読める。未解決の相手(`00-00-00-00-00-00`・「到達不可」)は読み飛ばす。
+pub fn parse_neighbors_windows(text: &str) -> Vec<Entry6> {
+    text.lines()
+        .filter_map(|line| {
+            let mut tokens = line.split_whitespace();
+            let ip = parse_v6(tokens.next()?)?;
+            let mac = Mac::parse(tokens.next()?).ok().filter(Mac::is_unicast)?;
+            Some(Entry6 { ip, mac })
+        })
+        .collect()
+}
+
+/// Linux の `ip -6 neigh` を読む。1 行は `2400::5 dev eth0 lladdr 02:00:00:00:00:05 STALE`。
+pub fn parse_ip_neigh(text: &str) -> Vec<Entry6> {
+    text.lines()
+        .filter_map(|line| {
+            let tokens: Vec<&str> = line.split_whitespace().collect();
+            let ip = parse_v6(tokens.first()?)?;
+            let at = tokens.iter().position(|t| *t == "lladdr")?;
+            let mac = Mac::parse(tokens.get(at + 1)?).ok().filter(Mac::is_unicast)?;
+            Some(Entry6 { ip, mac })
+        })
+        .collect()
+}
+
+/// macOS の `ndp -an` を読む。1 行は `2400::5 0:11:22:aa:bb:c en0 23h59m58s S R`。
+pub fn parse_ndp_macos(text: &str) -> Vec<Entry6> {
+    text.lines()
+        .filter_map(|line| {
+            let mut tokens = line.split_whitespace();
+            let ip = parse_v6(tokens.next()?)?;
+            let mac = parse_mac_loose(tokens.next()?)?;
+            Some(Entry6 { ip, mac })
+        })
+        .collect()
+}
+
 pub fn parse_windows(text: &str) -> Vec<Entry> {
     let mut iface = None;
     let mut entries = Vec::new();
@@ -56,9 +112,7 @@ pub fn parse_macos(text: &str) -> Vec<Entry> {
     text.lines()
         .filter_map(|line| {
             let ip = line.split_once('(')?.1.split_once(')')?.0.parse().ok()?;
-            let mac = line.split_once(" at ")?.1.split_whitespace().next()?;
-            let octets: Vec<String> = mac.split(':').map(|o| format!("{o:0>2}")).collect();
-            let mac = Mac::parse(&octets.join(":")).ok().filter(Mac::is_unicast)?;
+            let mac = parse_mac_loose(line.split_once(" at ")?.1.split_whitespace().next()?)?;
             Some(Entry { iface: None, ip, mac })
         })
         .collect()
@@ -75,6 +129,22 @@ pub fn read_table() -> std::io::Result<Vec<Entry>> {
         Ok(parse_macos(&String::from_utf8_lossy(&out.stdout)))
     } else {
         Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "ARP テーブルの取得は未対応の OS です"))
+    }
+}
+
+/// 近隣の表(IPv6)を読む。
+pub fn read_table6() -> std::io::Result<Vec<Entry6>> {
+    if cfg!(windows) {
+        let out = std::process::Command::new("netsh").args(["interface", "ipv6", "show", "neighbors"]).output()?;
+        Ok(parse_neighbors_windows(&String::from_utf8_lossy(&out.stdout)))
+    } else if cfg!(target_os = "linux") {
+        let out = std::process::Command::new("ip").args(["-6", "neigh", "show"]).output()?;
+        Ok(parse_ip_neigh(&String::from_utf8_lossy(&out.stdout)))
+    } else if cfg!(target_os = "macos") {
+        let out = std::process::Command::new("/usr/sbin/ndp").arg("-an").output()?;
+        Ok(parse_ndp_macos(&String::from_utf8_lossy(&out.stdout)))
+    } else {
+        Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "近隣の表の取得は未対応の OS です"))
     }
 }
 
@@ -150,6 +220,51 @@ not an entry
         let e = parse_windows(text);
         assert_eq!(e.len(), 1);
         assert_eq!(e[0].ip, Ipv4Addr::new(192, 168, 0, 46));
+    }
+
+    #[test]
+    fn windows_neighbors_in_japanese() {
+        // 実機(Windows 11)の出力から。未解決・マルチキャストの項目は読み飛ばす
+        let text = "
+インターフェイス 16: イーサネット
+
+インターネット アドレス                        物理アドレス       種類
+--------------------------------------------  -----------------  -----------
+2400:4052:7ba0:3100:6e2:92bd:bbe9:8261        到達不可               到達不可
+2400:4052:7ba0:3100:dc6:1404:4f6a:cf68        00-00-00-00-00-00  到達不可
+2400:4052:7ba0:3100:2eff:65ff:fe20:b438       2c-ff-65-20-b4-38  到達可能 (ルーター)
+2400:4052:7ba0:3100:8129:30e7:82e2:6e51       00-e0-4c-5d-7e-90  Stale
+ff02::2                                       33-33-00-00-00-02  恒久
+";
+        let e = parse_neighbors_windows(text);
+        assert_eq!(e.len(), 2, "{e:?}");
+        assert_eq!(e[1], Entry6 { ip: "2400:4052:7ba0:3100:8129:30e7:82e2:6e51".parse().unwrap(), mac: mac("00:e0:4c:5d:7e:90") });
+    }
+
+    #[test]
+    fn linux_ip_neigh() {
+        let text = "\
+2400:4052::5 dev eth0 lladdr 02:00:00:00:00:05 STALE
+fe80::1 dev eth0 lladdr 2c:ff:65:20:b4:38 router REACHABLE
+2400:4052::6 dev eth0 FAILED
+";
+        let e = parse_ip_neigh(text);
+        assert_eq!(e.len(), 2, "{e:?}");
+        assert_eq!(e[0], Entry6 { ip: "2400:4052::5".parse().unwrap(), mac: mac("02:00:00:00:00:05") });
+    }
+
+    #[test]
+    fn macos_ndp() {
+        let text = "\
+Neighbor                             Linklayer Address  Netif Expire    St Flgs Prbs
+2400:4052::5                         0:11:22:aa:bb:c    en0 23h59m58s S
+fe80::1%en0                          2c:ff:65:20:b4:38  en0 23h59m58s R  R
+2400:4052::6                         (incomplete)       en0 expired   N
+";
+        let e = parse_ndp_macos(text);
+        assert_eq!(e.len(), 2, "{e:?}");
+        assert_eq!(e[0].mac, mac("00:11:22:aa:bb:0c"));
+        assert_eq!(e[1].ip, "fe80::1".parse::<Ipv6Addr>().unwrap());
     }
 
     #[test]
